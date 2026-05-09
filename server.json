@@ -1,0 +1,501 @@
+const express = require('express');
+const http = require('http');
+const socketIo = require('socket.io');
+const nodemailer = require('nodemailer');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { v4: uuidv4 } = require('uuid');
+const path = require('path');
+const fs = require('fs');
+
+const app = express();
+const server = http.createServer(app);
+const io = socketIo(server);
+
+app.use(express.json());
+app.use(express.static('public'));
+
+// База данных в JSON (для простоты на бесплатном хостинге)
+const DB_FILE = './database.json';
+
+// Загружаем или создаем базу данных
+let db = {
+    users: [],
+    devices: {},
+    games: [],
+    waitingPlayers: []
+};
+
+if (fs.existsSync(DB_FILE)) {
+    db = JSON.parse(fs.readFileSync(DB_FILE));
+}
+
+// Сохраняем базу данных
+function saveDB() {
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+// Настройка почты (используй свой email и пароль приложения)
+const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: {
+        user: process.env.EMAIL_USER || 'your-email@gmail.com',
+        pass: process.env.EMAIL_PASS || 'your-app-password'
+    }
+});
+
+// Генерация кода подтверждения
+function generateCode() {
+    return Math.floor(100000 + Math.random() * 900000).toString();
+}
+
+// Отправка email
+async function sendVerificationEmail(email, code) {
+    const mailOptions = {
+        from: process.env.EMAIL_USER,
+        to: email,
+        subject: 'Подтверждение регистрации на Chess Site',
+        html: `<h2>Ваш код подтверждения: <strong>${code}</strong></h2><p>Код действителен 10 минут</p>`
+    };
+    await transporter.sendMail(mailOptions);
+}
+
+// Регистрация
+app.post('/api/register', async (req, res) => {
+    const { email, nickname, password, deviceId } = req.body;
+    
+    // Проверка на существование email
+    if (db.users.find(u => u.email === email)) {
+        return res.json({ success: false, message: 'Email уже зарегистрирован' });
+    }
+    
+    // Проверка на существование ника
+    if (db.users.find(u => u.nickname === nickname)) {
+        return res.json({ success: false, message: 'Никнейм уже занят' });
+    }
+    
+    // Проверка устройства (одно устройство - один аккаунт)
+    if (db.devices[deviceId] && db.devices[deviceId] !== email) {
+        return res.json({ success: false, message: 'На этом устройстве уже есть аккаунт' });
+    }
+    
+    const code = generateCode();
+    const hashedPassword = await bcrypt.hash(password, 10);
+    
+    // Временно сохраняем пользователя
+    const tempUser = {
+        email,
+        nickname,
+        password: hashedPassword,
+        code,
+        codeExpires: Date.now() + 600000, // 10 минут
+        verified: false,
+        elo: 1200,
+        games: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        deviceId
+    };
+    
+    // Удаляем старые временные записи с этим email
+    db.users = db.users.filter(u => u.email !== email || u.verified);
+    db.users.push(tempUser);
+    saveDB();
+    
+    try {
+        await sendVerificationEmail(email, code);
+        res.json({ success: true, message: 'Код отправлен на email' });
+    } catch (error) {
+        res.json({ success: false, message: 'Ошибка отправки email' });
+    }
+});
+
+// Подтверждение кода
+app.post('/api/verify', (req, res) => {
+    const { email, code, deviceId } = req.body;
+    
+    const user = db.users.find(u => u.email === email && !u.verified);
+    
+    if (!user) {
+        return res.json({ success: false, message: 'Пользователь не найден' });
+    }
+    
+    if (user.code !== code) {
+        return res.json({ success: false, message: 'Неверный код' });
+    }
+    
+    if (Date.now() > user.codeExpires) {
+        return res.json({ success: false, message: 'Код истек' });
+    }
+    
+    user.verified = true;
+    delete user.code;
+    delete user.codeExpires;
+    user.deviceId = deviceId;
+    db.devices[deviceId] = email;
+    
+    // Генерируем токен
+    const token = jwt.sign({ email, nickname: user.nickname }, 'chess-secret-key');
+    user.token = token;
+    
+    saveDB();
+    
+    res.json({ 
+        success: true, 
+        token,
+        user: {
+            email: user.email,
+            nickname: user.nickname,
+            elo: user.elo
+        }
+    });
+});
+
+// Вход
+app.post('/api/login', async (req, res) => {
+    const { email, password, deviceId } = req.body;
+    
+    const user = db.users.find(u => u.email === email && u.verified);
+    
+    if (!user) {
+        return res.json({ success: false, message: 'Пользователь не найден' });
+    }
+    
+    // Проверка устройства
+    if (user.deviceId && user.deviceId !== deviceId) {
+        return res.json({ success: false, message: 'Этот аккаунт привязан к другому устройству' });
+    }
+    
+    // Если пользователь заходит с нового устройства
+    if (!user.deviceId) {
+        user.deviceId = deviceId;
+        db.devices[deviceId] = email;
+    }
+    
+    const validPassword = await bcrypt.compare(password, user.password);
+    if (!validPassword) {
+        return res.json({ success: false, message: 'Неверный пароль' });
+    }
+    
+    const token = jwt.sign({ email, nickname: user.nickname }, 'chess-secret-key');
+    user.token = token;
+    saveDB();
+    
+    res.json({ 
+        success: true, 
+        token,
+        user: {
+            email: user.email,
+            nickname: user.nickname,
+            elo: user.elo,
+            games: user.games,
+            wins: user.wins,
+            losses: user.losses,
+            draws: user.draws
+        }
+    });
+});
+
+// Автоматический вход по сохраненному токену
+app.post('/api/auto-login', (req, res) => {
+    const { token, deviceId } = req.body;
+    
+    try {
+        const decoded = jwt.verify(token, 'chess-secret-key');
+        const user = db.users.find(u => u.email === decoded.email && u.verified);
+        
+        if (!user) {
+            return res.json({ success: false });
+        }
+        
+        // Обновляем привязку к устройству
+        if (!user.deviceId || user.deviceId !== deviceId) {
+            user.deviceId = deviceId;
+            db.devices[deviceId] = decoded.email;
+            saveDB();
+        }
+        
+        res.json({ 
+            success: true,
+            user: {
+                email: user.email,
+                nickname: user.nickname,
+                elo: user.elo,
+                games: user.games,
+                wins: user.wins,
+                losses: user.losses,
+                draws: user.draws
+            }
+        });
+    } catch (error) {
+        res.json({ success: false });
+    }
+});
+
+// WebSocket для игры
+const activeGames = new Map();
+const playerSockets = new Map();
+
+io.on('connection', (socket) => {
+    console.log('Новое подключение:', socket.id);
+    
+    // Аутентификация игрока
+    socket.on('auth', (data) => {
+        try {
+            const decoded = jwt.verify(data.token, 'chess-secret-key');
+            const user = db.users.find(u => u.email === decoded.email);
+            if (user) {
+                socket.user = user;
+                playerSockets.set(user.email, socket.id);
+                
+                // Возвращаем в лобби если был в игре
+                if (activeGames.has(user.email)) {
+                    const game = activeGames.get(user.email);
+                    game.disconnect(user.email);
+                }
+                
+                socket.emit('auth_success', { user });
+            }
+        } catch (error) {
+            socket.emit('auth_error');
+        }
+    });
+    
+    // Поиск игры
+    socket.on('find_game', () => {
+        if (!socket.user) return;
+        
+        const player = {
+            email: socket.user.email,
+            nickname: socket.user.nickname,
+            elo: socket.user.elo,
+            socket: socket
+        };
+        
+        // Поиск подходящего противника (разница ELO < 200)
+        const opponent = db.waitingPlayers.find(p => 
+            p.email !== player.email && 
+            Math.abs(p.elo - player.elo) < 200
+        );
+        
+        if (opponent) {
+            // Создаем игру
+            const gameId = uuidv4();
+            const game = {
+                id: gameId,
+                white: opponent,
+                black: player,
+                board: initializeBoard(),
+                currentTurn: 'white',
+                moves: []
+            };
+            
+            activeGames.set(opponent.email, game);
+            activeGames.set(player.email, game);
+            
+            // Удаляем из очереди
+            db.waitingPlayers = db.waitingPlayers.filter(p => p.email !== opponent.email);
+            
+            // Отправляем начало игры
+            opponent.socket.emit('game_start', {
+                gameId,
+                color: 'white',
+                opponent: player.nickname,
+                opponentElo: player.elo
+            });
+            
+            socket.emit('game_start', {
+                gameId,
+                color: 'black',
+                opponent: opponent.nickname,
+                opponentElo: opponent.elo
+            });
+        } else {
+            // Добавляем в очередь
+            db.waitingPlayers.push(player);
+            socket.emit('waiting');
+        }
+    });
+    
+    // Ход в игре
+    socket.on('make_move', (data) => {
+        if (!socket.user) return;
+        
+        const game = activeGames.get(socket.user.email);
+        if (!game) return;
+        
+        // Проверка очереди хода
+        const playerColor = game.white.email === socket.user.email ? 'white' : 'black';
+        if (game.currentTurn !== playerColor) return;
+        
+        // Применяем ход
+        const moveResult = makeMove(game.board, data.from, data.to, playerColor);
+        if (!moveResult.success) return;
+        
+        game.board = moveResult.board;
+        game.moves.push({ from: data.from, to: data.to, color: playerColor });
+        game.currentTurn = playerColor === 'white' ? 'black' : 'white';
+        
+        // Отправляем ход противнику
+        const opponentColor = playerColor === 'white' ? 'black' : 'white';
+        const opponentEmail = game[opponentColor].email;
+        const opponentSocket = playerSockets.get(opponentEmail);
+        
+        if (opponentSocket) {
+            io.to(opponentSocket).emit('opponent_move', {
+                from: data.from,
+                to: data.to,
+                board: game.board
+            });
+        }
+        
+        // Проверка на мат/пат
+        const gameStatus = checkGameStatus(game.board, game.currentTurn);
+        if (gameStatus !== 'active') {
+            endGame(game, gameStatus);
+        }
+    });
+    
+    // Отключение
+    socket.on('disconnect', () => {
+        if (socket.user) {
+            // Удаляем из очереди
+            db.waitingPlayers = db.waitingPlayers.filter(p => p.email !== socket.user.email);
+            playerSockets.delete(socket.user.email);
+            
+            // Если был в игре, засчитываем поражение
+            if (activeGames.has(socket.user.email)) {
+                const game = activeGames.get(socket.user.email);
+                endGame(game, socket.user.email === game.white.email ? 'black_wins' : 'white_wins');
+            }
+        }
+    });
+});
+
+function initializeBoard() {
+    return [
+        ['r', 'n', 'b', 'q', 'k', 'b', 'n', 'r'],
+        ['p', 'p', 'p', 'p', 'p', 'p', 'p', 'p'],
+        ['', '', '', '', '', '', '', ''],
+        ['', '', '', '', '', '', '', ''],
+        ['', '', '', '', '', '', '', ''],
+        ['', '', '', '', '', '', '', ''],
+        ['P', 'P', 'P', 'P', 'P', 'P', 'P', 'P'],
+        ['R', 'N', 'B', 'Q', 'K', 'B', 'N', 'R']
+    ];
+}
+
+function makeMove(board, from, to, color) {
+    // Простая проверка хода (для полноценной игры нужна полная логика)
+    const piece = board[from.row][from.col];
+    
+    if (!piece) return { success: false };
+    
+    // Проверка цвета фигуры
+    if ((color === 'white' && piece === piece.toLowerCase()) ||
+        (color === 'black' && piece === piece.toUpperCase())) {
+        return { success: false };
+    }
+    
+    // Применяем ход
+    const newBoard = board.map(row => [...row]);
+    newBoard[to.row][to.col] = piece;
+    newBoard[from.row][from.col] = '';
+    
+    return { success: true, board: newBoard };
+}
+
+function checkGameStatus(board, currentTurn) {
+    // Упрощенная проверка (в реальной игре нужна полная логика)
+    const hasKing = board.some(row => 
+        row.some(cell => cell === (currentTurn === 'white' ? 'K' : 'k'))
+    );
+    
+    if (!hasKing) return currentTurn === 'white' ? 'black_wins' : 'white_wins';
+    
+    return 'active';
+}
+
+function endGame(game, result) {
+    // Обновляем ELO
+    const whiteUser = db.users.find(u => u.email === game.white.email);
+    const blackUser = db.users.find(u => u.email === game.black.email);
+    
+    if (whiteUser && blackUser) {
+        const eloChange = calculateELO(whiteUser.elo, blackUser.elo, result);
+        
+        whiteUser.elo += eloChange.white;
+        blackUser.elo += eloChange.black;
+        
+        whiteUser.games++;
+        blackUser.games++;
+        
+        switch(result) {
+            case 'white_wins':
+                whiteUser.wins++;
+                blackUser.losses++;
+                break;
+            case 'black_wins':
+                blackUser.wins++;
+                whiteUser.losses++;
+                break;
+            case 'draw':
+                whiteUser.draws++;
+                blackUser.draws++;
+                break;
+        }
+        
+        saveDB();
+        
+        // Отправляем результат игрокам
+        const whiteSocket = playerSockets.get(game.white.email);
+        const blackSocket = playerSockets.get(game.black.email);
+        
+        const resultData = {
+            result,
+            whiteElo: whiteUser.elo,
+            blackElo: blackUser.elo,
+            eloChange
+        };
+        
+        if (whiteSocket) io.to(whiteSocket).emit('game_over', resultData);
+        if (blackSocket) io.to(blackSocket).emit('game_over', resultData);
+    }
+    
+    activeGames.delete(game.white.email);
+    activeGames.delete(game.black.email);
+}
+
+function calculateELO(whiteElo, blackElo, result) {
+    const K = 32;
+    const expectedWhite = 1 / (1 + Math.pow(10, (blackElo - whiteElo) / 400));
+    const expectedBlack = 1 - expectedWhite;
+    
+    let scoreWhite, scoreBlack;
+    
+    switch(result) {
+        case 'white_wins':
+            scoreWhite = 1;
+            scoreBlack = 0;
+            break;
+        case 'black_wins':
+            scoreWhite = 0;
+            scoreBlack = 1;
+            break;
+        case 'draw':
+            scoreWhite = 0.5;
+            scoreBlack = 0.5;
+            break;
+    }
+    
+    return {
+        white: Math.round(K * (scoreWhite - expectedWhite)),
+        black: Math.round(K * (scoreBlack - expectedBlack))
+    };
+}
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+    console.log(`Сервер запущен на порту ${PORT}`);
+});
